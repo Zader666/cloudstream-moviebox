@@ -85,8 +85,10 @@ class MovieBoxProvider : MainAPI() {
         }
         if (includePlayHeader) {
             put("x-fetch-thief1", "everyday1\u00a0")
-            // Play endpoint returns 403 invalid region without this.
+            // Play endpoint returns 403 invalid region without these.
             put("X-Forwarded-For", "1.1.1.1")
+            put("CF-Connecting-IP", "1.1.1.1")
+            put("X-Real-IP", "1.1.1.1")
         }
     }
 
@@ -474,24 +476,44 @@ class MovieBoxProvider : MainAPI() {
             append("&supportCodecs%5Bhevc%5D=2")
         }
 
-        val resp = app.get(
-            url = playUrl,
-            headers = baseHeaders(
-                referer = referer,
-                token = token,
-                includePlayHeader = true,
-            ),
-        )
-        extractToken(resp.okhttpResponse.headers, resp.cookies)?.let { cachedToken = it }
+        // Attempt 1: current token with play headers. Attempt 2: fresh token
+        // without the x-fetc headers, in case either is what the API rejects.
+        var playData: PlayData? = null
+        val attempts = listOf(token to true, null to false)
+        for ((attemptToken, withPlayHeaders) in attempts) {
+            val useToken = attemptToken ?: ensureToken(forceRefresh = true)
+            val resp = runCatching {
+                app.get(
+                    url = playUrl,
+                    headers = baseHeaders(
+                        referer = referer,
+                        token = useToken,
+                        includePlayHeader = withPlayHeaders,
+                    ) + if (withPlayHeaders) emptyMap() else mapOf(
+                        "X-Forwarded-For" to "1.1.1.1",
+                        "CF-Connecting-IP" to "1.1.1.1",
+                        "X-Real-IP" to "1.1.1.1",
+                    ),
+                )
+            }.getOrNull() ?: continue
+            extractToken(resp.okhttpResponse.headers, resp.cookies)?.let { cachedToken = it }
+            val data = tryParseJson<ApiEnvelope<PlayData>>(resp.text)?.data
+            if (data != null) {
+                playData = data
+                val hasStreams = !data.streams.isNullOrEmpty() ||
+                    !data.hls.isNullOrEmpty() || !data.dash.isNullOrEmpty()
+                if (hasStreams) break
+            }
+        }
+        val playDataResult = playData ?: return false
+        if (playDataResult.vipLocked == true) return false
+        val playDataFinal = playDataResult
 
-        val playData = tryParseJson<ApiEnvelope<PlayData>>(resp.text)?.data ?: return false
-        if (playData.vipLocked == true) return false
-
-        val mp4Streams = playData.streams.orEmpty()
+        val mp4Streams = playDataFinal.streams.orEmpty()
             .filter { !it.url.isNullOrBlank() && it.vipLocked != true && !isPlaceholderClip(it) }
-        val hlsStreams = playData.hls.orEmpty()
+        val hlsStreams = playDataFinal.hls.orEmpty()
             .filter { !it.url.isNullOrBlank() && it.vipLocked != true }
-        val dashStreams = playData.dash.orEmpty()
+        val dashStreams = playDataFinal.dash.orEmpty()
             .filter { !it.url.isNullOrBlank() && it.vipLocked != true }
 
         // Fetch public captions/subtitles using the first available MP4 stream ID
