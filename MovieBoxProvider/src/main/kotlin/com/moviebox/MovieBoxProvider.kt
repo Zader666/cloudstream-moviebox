@@ -30,8 +30,6 @@ import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -537,7 +535,7 @@ class MovieBoxProvider : MainAPI() {
                     "x-fetch-thief" to "everyday\u00A0",
                     "x-fetch-thief1" to "everyday1\u00A0",
                 )
-                val (code, body) = withContext(Dispatchers.IO) { rawHttpsGet(playUrl, headers) }
+                val (code, body) = rawHttpsGet(playUrl, headers)
                 if (code != 200) null
                 else tryParseJson<ApiEnvelope<PlayData>>(body)?.data
             }.getOrNull() ?: continue
