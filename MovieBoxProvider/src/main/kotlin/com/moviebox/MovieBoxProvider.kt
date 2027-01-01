@@ -123,10 +123,51 @@ class MovieBoxProvider : MainAPI() {
         return TvType.TvSeries
     }
 
+    // Adult-content filter: MovieBox does not flag every 18+/21+ title with
+    // isPornographic, so genre/title/description are checked as well.
+    // Ordinary 18+-rated films (action, horror, thriller) stay visible.
+    private val adultGenreTerms = setOf(
+        "adult", "erotic", "erotica", "porn", "pornographic", "pornography",
+        "hentai", "xxx", "18+", "21+", "nc-17", "softcore", "hardcore",
+    )
+
+    private val adultTextRegex = Regex(
+        """(?i)\b(bokep|porn\w*|hentai|xxx|erotic\w*|softcore|hardcore|sex\s*tape|adult\s+(film|movie|video|content))\b|(?<!\d)(18|21)\+"""
+    )
+
+    private fun SubjectItem.isAdultContent(): Boolean {
+        if (isPornographic == true) return true
+        val genreTokens = genre.orEmpty().lowercase()
+            .split(',', '/', '|', ';')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        // Exact token match for "adult" so the "Young Adult" genre stays visible.
+        if (genreTokens.any { token ->
+                token in adultGenreTerms ||
+                    listOf("porn", "erotic", "hentai", "xxx", "softcore", "hardcore")
+                        .any { term -> token.contains(term) }
+            }
+        ) return true
+        if (adultTextRegex.containsMatchIn(title.orEmpty())) return true
+        if (adultTextRegex.containsMatchIn(description.orEmpty())) return true
+        return false
+    }
+
+    private fun isAdultSearchQuery(query: String): Boolean {
+        val normalized = query.trim().lowercase()
+        // Legitimate titles that contain an adult keyword stay searchable.
+        if (normalized.contains("sex education") || normalized.contains("sex and the city")) {
+            return false
+        }
+        return Regex(
+            """(?i)\b(bokep|porn\w*|adult|sex|hentai|xxx|erotic\w*|jav|nude|nudity)\b|(?<!\d)(18|21)\+"""
+        ).containsMatchIn(normalized)
+    }
+
     private fun SubjectItem.toSearchResponse(): SearchResponse? {
         val id = detailPath?.takeIf { it.isNotBlank() } ?: return null
         val displayTitle = title?.takeIf { it.isNotBlank() } ?: return null
-        if (isPornographic == true) return null
+        if (isAdultContent()) return null
         val href = "$mainUrl/play/$id"
         val poster = cover?.url
         val tvType = toTvType()
@@ -170,6 +211,7 @@ class MovieBoxProvider : MainAPI() {
                 val envelope = parseJson<ApiEnvelope<HomeData>>(resp.text)
                 envelope.data?.operatingList.orEmpty().mapNotNull { section ->
                     val title = section.title?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    if (adultTextRegex.containsMatchIn(title)) return@mapNotNull null
                     val rawSubjects = section.subjects.orEmpty()
                         .ifEmpty { section.mixTabs?.firstOrNull()?.subjects.orEmpty() }
                     val cards = rawSubjects.mapNotNull { it.toSearchResponse() }
@@ -230,7 +272,7 @@ class MovieBoxProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        if (query.isBlank()) return emptyList()
+        if (query.isBlank() || isAdultSearchQuery(query)) return emptyList()
         var token = ensureToken()
         var (code, body) = executeSearch(query, token)
         if (code == 400 || code == 401 || body.contains("invalid token", ignoreCase = true)) {
@@ -267,6 +309,7 @@ class MovieBoxProvider : MainAPI() {
         val detail = envelope.data ?: return null
         if (detail.isForbid == true) return null
         val subject = detail.subject ?: return null
+        if (subject.isAdultContent()) return null
         val subjectId = subject.subjectId?.takeIf { it.isNotBlank() } ?: return null
         val title = subject.title?.takeIf { it.isNotBlank() } ?: return null
         val poster = subject.cover?.url
