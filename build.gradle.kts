@@ -38,7 +38,7 @@ subprojects {
 
     cloudstream {
         // Automatically populated in GitHub Actions from GITHUB_REPOSITORY
-        setRepo(System.getenv("GITHUB_REPOSITORY") ?: "OWNER/REPO")
+        setRepo(System.getenv("GITHUB_REPOSITORY") ?: "Zader666/cloudstream-moviebox")
         authors = listOf("MovieBoxRepo")
     }
 

@@ -14,9 +14,8 @@ Repository ekstensi **CloudStream 3** untuk [moviebox26.com](https://moviebox26.
 2. Masuk ke **Settings → Extensions → Add Repository**.
 3. Masukkan URL `repo.json` repository ini:
    ```text
-   https://raw.githubusercontent.com/OWNER/REPO/builds/repo.json
+   https://raw.githubusercontent.com/Zader666/cloudstream-moviebox/builds/repo.json
    ```
-   *(Ganti `OWNER/REPO` dengan username dan nama repository GitHub kamu.)*
 4. Beri nama repository (misalnya `MovieBox`) lalu tekan **Add**.
 5. Buka repository tersebut dan pasang ekstensi **MovieBox**.
 
