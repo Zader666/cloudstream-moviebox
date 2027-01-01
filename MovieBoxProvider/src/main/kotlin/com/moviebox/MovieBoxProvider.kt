@@ -85,6 +85,8 @@ class MovieBoxProvider : MainAPI() {
         }
         if (includePlayHeader) {
             put("x-fetch-thief1", "everyday1\u00a0")
+            // Play endpoint returns 403 invalid region without this.
+            put("X-Forwarded-For", "1.1.1.1")
         }
     }
 
@@ -128,11 +130,11 @@ class MovieBoxProvider : MainAPI() {
     // Ordinary 18+-rated films (action, horror, thriller) stay visible.
     private val adultGenreTerms = setOf(
         "adult", "erotic", "erotica", "porn", "pornographic", "pornography",
-        "hentai", "xxx", "18+", "21+", "nc-17", "softcore", "hardcore",
+        "hentai", "ecchi", "xxx", "18+", "21+", "nc-17", "softcore", "hardcore",
     )
 
     private val adultTextRegex = Regex(
-        """(?i)\b(bokep|porn\w*|hentai|xxx|erotic\w*|softcore|hardcore|sex\s*tape|adult\s+(film|movie|video|content))\b|(?<!\d)(18|21)\+"""
+        """(?i)\b(bokep|porn\w*|hentai|ecchi|xxx|erotic\w*|softcore|hardcore|sex\s*tape|adult\s+(film|movie|video|content)|anime\s+edition)\b|(?<!\d)(18|21)\+"""
     )
 
     // Midnight (MovieBox's adult tab, tabId=9) blocklist: everything listed
@@ -149,20 +151,31 @@ class MovieBoxProvider : MainAPI() {
 
     private suspend fun ensureMidnightBlocklist() {
         if (midnightBlocklistLoaded) return
-        runCatching {
-            val resp = app.get(
-                url = "$mainUrl/wefeed-h5api-bff/tab-operating?host=${hostName()}&tabId=9",
-                headers = baseHeaders(),
-            )
+        // Two attempts, second against the API host directly, so a single
+        // failed fetch does not let Midnight cards slip into search results.
+        val urls = listOf(
+            "$mainUrl/wefeed-h5api-bff/tab-operating?host=${hostName()}&tabId=9",
+            "https://h5-api.aoneroom.com/wefeed-h5api-bff/tab-operating?host=${hostName()}&tabId=9",
+        )
+        for (url in urls) {
+            if (midnightBlocklistLoaded) return
+            runCatching {
+                val resp = app.get(
+                    url = url,
+                    headers = baseHeaders(),
+                )
             extractToken(resp.okhttpResponse.headers, resp.cookies)?.let { cachedToken = it }
             val envelope = tryParseJson<ApiEnvelope<HomeData>>(resp.text)
             val subjects = envelope?.data?.operatingList.orEmpty().flatMap { section ->
                 section.subjects.orEmpty() +
                     section.mixTabs.orEmpty().flatMap { it.subjects.orEmpty() }
             }
-            midnightSubjectIds = subjects.mapNotNull { it.subjectId }.toSet()
-            midnightDetailPaths = subjects.mapNotNull { it.detailPath }.toSet()
-            midnightBlocklistLoaded = true
+                if (subjects.isNotEmpty()) {
+                    midnightSubjectIds = subjects.mapNotNull { it.subjectId }.toSet()
+                    midnightDetailPaths = subjects.mapNotNull { it.detailPath }.toSet()
+                    midnightBlocklistLoaded = true
+                }
+            }
         }
         // On failure the genre/title filter below still applies.
     }
