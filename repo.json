@@ -1,0 +1,8 @@
+{
+  "name": "MovieBox CloudStream Repository",
+  "description": "Repository ekstensi CloudStream 3 untuk MovieBox (moviebox26.com)",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/Zader666/cloudstream-moviebox/builds/plugins.json"
+  ]
+}
