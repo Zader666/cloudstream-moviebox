@@ -135,8 +135,42 @@ class MovieBoxProvider : MainAPI() {
         """(?i)\b(bokep|porn\w*|hentai|xxx|erotic\w*|softcore|hardcore|sex\s*tape|adult\s+(film|movie|video|content))\b|(?<!\d)(18|21)\+"""
     )
 
+    // Midnight (MovieBox's adult tab, tabId=9) blocklist: everything listed
+    // there is hidden whatever its type/genre, because isPornographic is
+    // false and genre is innocuous (Drama/Action) for many Midnight items.
+    @Volatile
+    private var midnightSubjectIds: Set<String> = emptySet()
+
+    @Volatile
+    private var midnightDetailPaths: Set<String> = emptySet()
+
+    @Volatile
+    private var midnightBlocklistLoaded: Boolean = false
+
+    private suspend fun ensureMidnightBlocklist() {
+        if (midnightBlocklistLoaded) return
+        runCatching {
+            val resp = app.get(
+                url = "$mainUrl/wefeed-h5api-bff/tab-operating?host=${hostName()}&tabId=9",
+                headers = baseHeaders(),
+            )
+            extractToken(resp.okhttpResponse.headers, resp.cookies)?.let { cachedToken = it }
+            val envelope = tryParseJson<ApiEnvelope<HomeData>>(resp.text)
+            val subjects = envelope?.data?.operatingList.orEmpty().flatMap { section ->
+                section.subjects.orEmpty() +
+                    section.mixTabs.orEmpty().flatMap { it.subjects.orEmpty() }
+            }
+            midnightSubjectIds = subjects.mapNotNull { it.subjectId }.toSet()
+            midnightDetailPaths = subjects.mapNotNull { it.detailPath }.toSet()
+            midnightBlocklistLoaded = true
+        }
+        // On failure the genre/title filter below still applies.
+    }
+
     private fun SubjectItem.isAdultContent(): Boolean {
         if (isPornographic == true) return true
+        if (subjectId != null && subjectId in midnightSubjectIds) return true
+        if (detailPath != null && detailPath in midnightDetailPaths) return true
         val genreTokens = genre.orEmpty().lowercase()
             .split(',', '/', '|', ';')
             .map { it.trim() }
@@ -200,6 +234,7 @@ class MovieBoxProvider : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        ensureMidnightBlocklist()
         val items = when (request.data) {
             "home" -> {
                 if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
@@ -211,7 +246,9 @@ class MovieBoxProvider : MainAPI() {
                 val envelope = parseJson<ApiEnvelope<HomeData>>(resp.text)
                 envelope.data?.operatingList.orEmpty().mapNotNull { section ->
                     val title = section.title?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                    if (adultTextRegex.containsMatchIn(title)) return@mapNotNull null
+                    if (adultTextRegex.containsMatchIn(title) ||
+                        title.contains("midnight", ignoreCase = true)
+                    ) return@mapNotNull null
                     val rawSubjects = section.subjects.orEmpty()
                         .ifEmpty { section.mixTabs?.firstOrNull()?.subjects.orEmpty() }
                     val cards = rawSubjects.mapNotNull { it.toSearchResponse() }
@@ -273,6 +310,7 @@ class MovieBoxProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         if (query.isBlank() || isAdultSearchQuery(query)) return emptyList()
+        ensureMidnightBlocklist()
         var token = ensureToken()
         var (code, body) = executeSearch(query, token)
         if (code == 400 || code == 401 || body.contains("invalid token", ignoreCase = true)) {
@@ -309,6 +347,7 @@ class MovieBoxProvider : MainAPI() {
         val detail = envelope.data ?: return null
         if (detail.isForbid == true) return null
         val subject = detail.subject ?: return null
+        ensureMidnightBlocklist()
         if (subject.isAdultContent()) return null
         val subjectId = subject.subjectId?.takeIf { it.isNotBlank() } ?: return null
         val title = subject.title?.takeIf { it.isNotBlank() } ?: return null
