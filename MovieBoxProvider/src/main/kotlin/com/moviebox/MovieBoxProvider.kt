@@ -30,8 +30,15 @@ import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URI
 import java.net.URLEncoder
+import javax.net.ssl.SSLSocket
 
 class MovieBoxProvider : MainAPI() {
     override var mainUrl = "https://moviebox26.com"
@@ -454,6 +461,93 @@ class MovieBoxProvider : MainAPI() {
         return if (maxEp > 0) (1..maxEp).toList() else emptyList()
     }
 
+    // The H5 play API only returns real streams when the x-fetc headers are
+    // sent with a trailing non-breaking space, which OkHttp refuses to send.
+    // A raw TLS socket sends them as-is (ISO-8859-1), like the web client.
+    private fun rawHttpsGet(url: String, headers: Map<String, String>): Pair<Int, String> {
+        val httpUrl = url.toHttpUrl()
+        val client = app.baseClient
+        val plain = Socket()
+        try {
+            plain.connect(InetSocketAddress(client.dns.lookup(httpUrl.host).first(), httpUrl.port), 10_000)
+            plain.soTimeout = 15_000
+            val socket = client.sslSocketFactory.createSocket(plain, httpUrl.host, httpUrl.port, true) as SSLSocket
+            socket.startHandshake()
+            if (!client.hostnameVerifier.verify(httpUrl.host, socket.session)) {
+                throw IOException("Bad certificate for ${httpUrl.host}")
+            }
+            val path = httpUrl.encodedPath + (httpUrl.encodedQuery?.let { "?$it" } ?: "")
+            val request = buildString {
+                append("GET $path HTTP/1.1\r\nHost: ${httpUrl.host}\r\n")
+                for ((key, value) in headers) append("$key: $value\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            socket.outputStream.write(request.toByteArray(Charsets.ISO_8859_1))
+            socket.outputStream.flush()
+            val reply = String(socket.inputStream.readBytes(), Charsets.ISO_8859_1)
+            val head = reply.substringBefore("\r\n\r\n")
+            var body = reply.substringAfter("\r\n\r\n", "")
+            if (Regex("(?im)^transfer-encoding:.*chunked").containsMatchIn(head)) {
+                body = buildString {
+                    var pos = 0
+                    while (true) {
+                        val lineEnd = body.indexOf("\r\n", pos)
+                        if (lineEnd < 0) break
+                        val size = body.substring(pos, lineEnd).substringBefore(';').trim().toIntOrNull(16)
+                        if (size == null || size == 0) break
+                        val start = lineEnd + 2
+                        append(body, start, minOf(start + size, body.length))
+                        pos = start + size + 2
+                        if (pos >= body.length) break
+                    }
+                }
+            }
+            val code = head.substringBefore("\r\n").split(" ").getOrNull(1)?.toIntOrNull() ?: 0
+            return code to String(body.toByteArray(Charsets.ISO_8859_1), Charsets.UTF_8)
+        } finally {
+            plain.close()
+        }
+    }
+
+    private suspend fun fetchWebPlayData(payload: LoadLinkPayload): PlayData? {
+        val sites = listOf(
+            "https://mzfi.me",
+            "https://netnaija.film",
+            "https://movieboxhd.net",
+            "https://123moviesfree.club",
+            mainUrl,
+            "https://h5-api.aoneroom.com",
+        )
+        for (site in sites) {
+            val data = runCatching {
+                val playUrl = "$site/wefeed-h5api-bff/subject/play" +
+                    "?subjectId=${encodeParam(payload.subjectId)}" +
+                    "&se=${payload.se}&ep=${payload.ep}" +
+                    "&detailPath=${encodeParam(payload.detailPath)}" +
+                    "&streamSignType=1&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1"
+                val headers = mapOf(
+                    "User-Agent" to userAgent,
+                    "Accept" to "application/json",
+                    "Origin" to site,
+                    "Referer" to "$site/spa/videoPlayPage/movies/${payload.detailPath}" +
+                        "?id=${payload.subjectId}&type=/movie/detail" +
+                        "&detailSe=${payload.se}&detailEp=${payload.ep}&lang=en",
+                    "X-Client-Info" to """{"timezone":"Asia/Jakarta"}""",
+                    "x-fetc-url" to "h5sec\u00A0",
+                    "x-fetch-thief" to "everyday\u00A0",
+                    "x-fetch-thief1" to "everyday1\u00A0",
+                )
+                val (code, body) = withContext(Dispatchers.IO) { rawHttpsGet(playUrl, headers) }
+                if (code != 200) null
+                else tryParseJson<ApiEnvelope<PlayData>>(body)?.data
+            }.getOrNull() ?: continue
+            val hasRealStreams = data.streams.orEmpty().any { !it.url.isNullOrBlank() && !isPlaceholderClip(it) } ||
+                !data.hls.isNullOrEmpty() || !data.dash.isNullOrEmpty()
+            if (hasRealStreams) return data
+        }
+        return null
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -478,8 +572,8 @@ class MovieBoxProvider : MainAPI() {
 
         // Attempt 1: current token with play headers. Attempt 2: fresh token
         // without the x-fetc headers, in case either is what the API rejects.
-        var playData: PlayData? = null
-        val attempts = listOf(token to true, null to false)
+        var playData: PlayData? = fetchWebPlayData(payload)
+        val attempts = if (playData != null) emptyList() else listOf(token to true, null to false)
         for ((attemptToken, withPlayHeaders) in attempts) {
             val useToken = attemptToken ?: ensureToken(forceRefresh = true)
             val resp = runCatching {
