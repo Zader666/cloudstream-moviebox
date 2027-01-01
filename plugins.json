@@ -1,10 +1,10 @@
 [
     {
         "iconUrl": "https://h5-static.aoneroom.com/oneroomStatic/public/pwa/pwa1-512x512.png",
-        "fileHash": "sha256-ee378717a8e3ec35a1f5261f760abc7f5789453d178a32f06bd917abfb223f82",
+        "fileHash": "sha256-875940cb948b21dea6adcbc755a1e2e840f7c9aa601c0f1068a3d5d06c319d58",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/Zader666/cloudstream-moviebox",
-        "fileSize": 53358,
+        "fileSize": 57764,
         "status": 1,
         "language": "en",
         "authors": [
@@ -16,7 +16,7 @@
             "Anime",
             "AsianDrama"
         ],
-        "version": 1,
+        "version": 3,
         "internalName": "MovieBoxProvider",
         "description": "MovieBox (moviebox26.com) - Film, Series, Anime, dan Drama Asia",
         "url": "https://raw.githubusercontent.com/Zader666/cloudstream-moviebox/builds/MovieBoxProvider.cs3",
