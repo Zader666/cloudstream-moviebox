@@ -30,13 +30,8 @@ import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import java.io.IOException
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.net.URI
 import java.net.URLEncoder
-import javax.net.ssl.SSLSocket
 
 class MovieBoxProvider : MainAPI() {
     override var mainUrl = "https://moviebox26.com"
@@ -90,10 +85,6 @@ class MovieBoxProvider : MainAPI() {
         }
         if (includePlayHeader) {
             put("x-fetch-thief1", "everyday1\u00a0")
-            // Play endpoint returns 403 invalid region without these.
-            put("X-Forwarded-For", "1.1.1.1")
-            put("CF-Connecting-IP", "1.1.1.1")
-            put("X-Real-IP", "1.1.1.1")
         }
     }
 
@@ -132,96 +123,10 @@ class MovieBoxProvider : MainAPI() {
         return TvType.TvSeries
     }
 
-    // Adult-content filter: MovieBox does not flag every 18+/21+ title with
-    // isPornographic, so genre/title/description are checked as well.
-    // Ordinary 18+-rated films (action, horror, thriller) stay visible.
-    private val adultGenreTerms = setOf(
-        "adult", "erotic", "erotica", "porn", "pornographic", "pornography",
-        "hentai", "ecchi", "xxx", "18+", "21+", "nc-17", "softcore", "hardcore",
-    )
-
-    private val adultTextRegex = Regex(
-        """(?i)\b(bokep|porn\w*|hentai|ecchi|xxx|erotic\w*|softcore|hardcore|sex\s*tape|adult\s+(film|movie|video|content)|anime\s+edition)\b|(?<!\d)(18|21)\+"""
-    )
-
-    // Midnight (MovieBox's adult tab, tabId=9) blocklist: everything listed
-    // there is hidden whatever its type/genre, because isPornographic is
-    // false and genre is innocuous (Drama/Action) for many Midnight items.
-    @Volatile
-    private var midnightSubjectIds: Set<String> = emptySet()
-
-    @Volatile
-    private var midnightDetailPaths: Set<String> = emptySet()
-
-    @Volatile
-    private var midnightBlocklistLoaded: Boolean = false
-
-    private suspend fun ensureMidnightBlocklist() {
-        if (midnightBlocklistLoaded) return
-        // Two attempts, second against the API host directly, so a single
-        // failed fetch does not let Midnight cards slip into search results.
-        val urls = listOf(
-            "$mainUrl/wefeed-h5api-bff/tab-operating?host=${hostName()}&tabId=9",
-            "https://h5-api.aoneroom.com/wefeed-h5api-bff/tab-operating?host=${hostName()}&tabId=9",
-        )
-        for (url in urls) {
-            if (midnightBlocklistLoaded) return
-            runCatching {
-                val resp = app.get(
-                    url = url,
-                    headers = baseHeaders(),
-                )
-            extractToken(resp.okhttpResponse.headers, resp.cookies)?.let { cachedToken = it }
-            val envelope = tryParseJson<ApiEnvelope<HomeData>>(resp.text)
-            val subjects = envelope?.data?.operatingList.orEmpty().flatMap { section ->
-                section.subjects.orEmpty() +
-                    section.mixTabs.orEmpty().flatMap { it.subjects.orEmpty() }
-            }
-                if (subjects.isNotEmpty()) {
-                    midnightSubjectIds = subjects.mapNotNull { it.subjectId }.toSet()
-                    midnightDetailPaths = subjects.mapNotNull { it.detailPath }.toSet()
-                    midnightBlocklistLoaded = true
-                }
-            }
-        }
-        // On failure the genre/title filter below still applies.
-    }
-
-    private fun SubjectItem.isAdultContent(): Boolean {
-        if (isPornographic == true) return true
-        if (subjectId != null && subjectId in midnightSubjectIds) return true
-        if (detailPath != null && detailPath in midnightDetailPaths) return true
-        val genreTokens = genre.orEmpty().lowercase()
-            .split(',', '/', '|', ';')
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-        // Exact token match for "adult" so the "Young Adult" genre stays visible.
-        if (genreTokens.any { token ->
-                token in adultGenreTerms ||
-                    listOf("porn", "erotic", "hentai", "xxx", "softcore", "hardcore")
-                        .any { term -> token.contains(term) }
-            }
-        ) return true
-        if (adultTextRegex.containsMatchIn(title.orEmpty())) return true
-        if (adultTextRegex.containsMatchIn(description.orEmpty())) return true
-        return false
-    }
-
-    private fun isAdultSearchQuery(query: String): Boolean {
-        val normalized = query.trim().lowercase()
-        // Legitimate titles that contain an adult keyword stay searchable.
-        if (normalized.contains("sex education") || normalized.contains("sex and the city")) {
-            return false
-        }
-        return Regex(
-            """(?i)\b(bokep|porn\w*|adult|sex|hentai|xxx|erotic\w*|jav|nude|nudity)\b|(?<!\d)(18|21)\+"""
-        ).containsMatchIn(normalized)
-    }
-
     private fun SubjectItem.toSearchResponse(): SearchResponse? {
         val id = detailPath?.takeIf { it.isNotBlank() } ?: return null
         val displayTitle = title?.takeIf { it.isNotBlank() } ?: return null
-        if (isAdultContent()) return null
+        if (isPornographic == true) return null
         val href = "$mainUrl/play/$id"
         val poster = cover?.url
         val tvType = toTvType()
@@ -254,7 +159,6 @@ class MovieBoxProvider : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        ensureMidnightBlocklist()
         val items = when (request.data) {
             "home" -> {
                 if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
@@ -266,9 +170,6 @@ class MovieBoxProvider : MainAPI() {
                 val envelope = parseJson<ApiEnvelope<HomeData>>(resp.text)
                 envelope.data?.operatingList.orEmpty().mapNotNull { section ->
                     val title = section.title?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                    if (adultTextRegex.containsMatchIn(title) ||
-                        title.contains("midnight", ignoreCase = true)
-                    ) return@mapNotNull null
                     val rawSubjects = section.subjects.orEmpty()
                         .ifEmpty { section.mixTabs?.firstOrNull()?.subjects.orEmpty() }
                     val cards = rawSubjects.mapNotNull { it.toSearchResponse() }
@@ -329,8 +230,7 @@ class MovieBoxProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        if (query.isBlank() || isAdultSearchQuery(query)) return emptyList()
-        ensureMidnightBlocklist()
+        if (query.isBlank()) return emptyList()
         var token = ensureToken()
         var (code, body) = executeSearch(query, token)
         if (code == 400 || code == 401 || body.contains("invalid token", ignoreCase = true)) {
@@ -367,8 +267,6 @@ class MovieBoxProvider : MainAPI() {
         val detail = envelope.data ?: return null
         if (detail.isForbid == true) return null
         val subject = detail.subject ?: return null
-        ensureMidnightBlocklist()
-        if (subject.isAdultContent()) return null
         val subjectId = subject.subjectId?.takeIf { it.isNotBlank() } ?: return null
         val title = subject.title?.takeIf { it.isNotBlank() } ?: return null
         val poster = subject.cover?.url
@@ -459,93 +357,6 @@ class MovieBoxProvider : MainAPI() {
         return if (maxEp > 0) (1..maxEp).toList() else emptyList()
     }
 
-    // The H5 play API only returns real streams when the x-fetc headers are
-    // sent with a trailing non-breaking space, which OkHttp refuses to send.
-    // A raw TLS socket sends them as-is (ISO-8859-1), like the web client.
-    private fun rawHttpsGet(url: String, headers: Map<String, String>): Pair<Int, String> {
-        val httpUrl = url.toHttpUrl()
-        val client = app.baseClient
-        val plain = Socket()
-        try {
-            plain.connect(InetSocketAddress(client.dns.lookup(httpUrl.host).first(), httpUrl.port), 10_000)
-            plain.soTimeout = 15_000
-            val socket = client.sslSocketFactory.createSocket(plain, httpUrl.host, httpUrl.port, true) as SSLSocket
-            socket.startHandshake()
-            if (!client.hostnameVerifier.verify(httpUrl.host, socket.session)) {
-                throw IOException("Bad certificate for ${httpUrl.host}")
-            }
-            val path = httpUrl.encodedPath + (httpUrl.encodedQuery?.let { "?$it" } ?: "")
-            val request = buildString {
-                append("GET $path HTTP/1.1\r\nHost: ${httpUrl.host}\r\n")
-                for ((key, value) in headers) append("$key: $value\r\n")
-                append("Connection: close\r\n\r\n")
-            }
-            socket.outputStream.write(request.toByteArray(Charsets.ISO_8859_1))
-            socket.outputStream.flush()
-            val reply = String(socket.inputStream.readBytes(), Charsets.ISO_8859_1)
-            val head = reply.substringBefore("\r\n\r\n")
-            var body = reply.substringAfter("\r\n\r\n", "")
-            if (Regex("(?im)^transfer-encoding:.*chunked").containsMatchIn(head)) {
-                body = buildString {
-                    var pos = 0
-                    while (true) {
-                        val lineEnd = body.indexOf("\r\n", pos)
-                        if (lineEnd < 0) break
-                        val size = body.substring(pos, lineEnd).substringBefore(';').trim().toIntOrNull(16)
-                        if (size == null || size == 0) break
-                        val start = lineEnd + 2
-                        append(body, start, minOf(start + size, body.length))
-                        pos = start + size + 2
-                        if (pos >= body.length) break
-                    }
-                }
-            }
-            val code = head.substringBefore("\r\n").split(" ").getOrNull(1)?.toIntOrNull() ?: 0
-            return code to String(body.toByteArray(Charsets.ISO_8859_1), Charsets.UTF_8)
-        } finally {
-            plain.close()
-        }
-    }
-
-    private suspend fun fetchWebPlayData(payload: LoadLinkPayload): PlayData? {
-        val sites = listOf(
-            "https://mzfi.me",
-            "https://netnaija.film",
-            "https://movieboxhd.net",
-            "https://123moviesfree.club",
-            mainUrl,
-            "https://h5-api.aoneroom.com",
-        )
-        for (site in sites) {
-            val data = runCatching {
-                val playUrl = "$site/wefeed-h5api-bff/subject/play" +
-                    "?subjectId=${encodeParam(payload.subjectId)}" +
-                    "&se=${payload.se}&ep=${payload.ep}" +
-                    "&detailPath=${encodeParam(payload.detailPath)}" +
-                    "&streamSignType=1&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1"
-                val headers = mapOf(
-                    "User-Agent" to userAgent,
-                    "Accept" to "application/json",
-                    "Origin" to site,
-                    "Referer" to "$site/spa/videoPlayPage/movies/${payload.detailPath}" +
-                        "?id=${payload.subjectId}&type=/movie/detail" +
-                        "&detailSe=${payload.se}&detailEp=${payload.ep}&lang=en",
-                    "X-Client-Info" to """{"timezone":"Asia/Jakarta"}""",
-                    "x-fetc-url" to "h5sec\u00A0",
-                    "x-fetch-thief" to "everyday\u00A0",
-                    "x-fetch-thief1" to "everyday1\u00A0",
-                )
-                val (code, body) = rawHttpsGet(playUrl, headers)
-                if (code != 200) null
-                else tryParseJson<ApiEnvelope<PlayData>>(body)?.data
-            }.getOrNull() ?: continue
-            val hasRealStreams = data.streams.orEmpty().any { !it.url.isNullOrBlank() && !isPlaceholderClip(it) } ||
-                !data.hls.isNullOrEmpty() || !data.dash.isNullOrEmpty()
-            if (hasRealStreams) return data
-        }
-        return null
-    }
-
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -568,44 +379,24 @@ class MovieBoxProvider : MainAPI() {
             append("&supportCodecs%5Bhevc%5D=2")
         }
 
-        // Attempt 1: current token with play headers. Attempt 2: fresh token
-        // without the x-fetc headers, in case either is what the API rejects.
-        var playData: PlayData? = fetchWebPlayData(payload)
-        val attempts = if (playData != null) emptyList() else listOf(token to true, null to false)
-        for ((attemptToken, withPlayHeaders) in attempts) {
-            val useToken = attemptToken ?: ensureToken(forceRefresh = true)
-            val resp = runCatching {
-                app.get(
-                    url = playUrl,
-                    headers = baseHeaders(
-                        referer = referer,
-                        token = useToken,
-                        includePlayHeader = withPlayHeaders,
-                    ) + if (withPlayHeaders) emptyMap() else mapOf(
-                        "X-Forwarded-For" to "1.1.1.1",
-                        "CF-Connecting-IP" to "1.1.1.1",
-                        "X-Real-IP" to "1.1.1.1",
-                    ),
-                )
-            }.getOrNull() ?: continue
-            extractToken(resp.okhttpResponse.headers, resp.cookies)?.let { cachedToken = it }
-            val data = tryParseJson<ApiEnvelope<PlayData>>(resp.text)?.data
-            if (data != null) {
-                playData = data
-                val hasStreams = !data.streams.isNullOrEmpty() ||
-                    !data.hls.isNullOrEmpty() || !data.dash.isNullOrEmpty()
-                if (hasStreams) break
-            }
-        }
-        val playDataResult = playData ?: return false
-        if (playDataResult.vipLocked == true) return false
-        val playDataFinal = playDataResult
+        val resp = app.get(
+            url = playUrl,
+            headers = baseHeaders(
+                referer = referer,
+                token = token,
+                includePlayHeader = true,
+            ),
+        )
+        extractToken(resp.okhttpResponse.headers, resp.cookies)?.let { cachedToken = it }
 
-        val mp4Streams = playDataFinal.streams.orEmpty()
+        val playData = tryParseJson<ApiEnvelope<PlayData>>(resp.text)?.data ?: return false
+        if (playData.vipLocked == true) return false
+
+        val mp4Streams = playData.streams.orEmpty()
             .filter { !it.url.isNullOrBlank() && it.vipLocked != true && !isPlaceholderClip(it) }
-        val hlsStreams = playDataFinal.hls.orEmpty()
+        val hlsStreams = playData.hls.orEmpty()
             .filter { !it.url.isNullOrBlank() && it.vipLocked != true }
-        val dashStreams = playDataFinal.dash.orEmpty()
+        val dashStreams = playData.dash.orEmpty()
             .filter { !it.url.isNullOrBlank() && it.vipLocked != true }
 
         // Fetch public captions/subtitles using the first available MP4 stream ID
