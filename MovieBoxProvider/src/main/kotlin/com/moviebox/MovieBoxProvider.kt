@@ -1,5 +1,6 @@
 package com.moviebox
 
+import android.os.Build
 import com.lagradost.cloudstream3.Actor
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.HomePageList
@@ -30,8 +31,19 @@ import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.util.Locale
+import java.util.zip.GZIPInputStream
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 class MovieBoxProvider : MainAPI() {
     override var mainUrl = "https://moviebox26.com"
@@ -56,6 +68,7 @@ class MovieBoxProvider : MainAPI() {
     private val userAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
     @Volatile
     private var cachedToken: String? = null
 
@@ -63,11 +76,12 @@ class MovieBoxProvider : MainAPI() {
         runCatching { URI(mainUrl).host }.getOrNull().takeUnless { it.isNullOrBlank() }
             ?: "moviebox26.com"
 
-    private fun baseHeaders(
+    /**
+     * Pure ASCII headers safe for OkHttp / NiceHttp.
+     */
+    private fun asciiHeaders(
         referer: String = "$mainUrl/",
         token: String? = null,
-        includeClientBffHeaders: Boolean = false,
-        includePlayHeader: Boolean = false,
     ): Map<String, String> = buildMap {
         put("Accept", "application/json")
         put("Origin", mainUrl)
@@ -78,23 +92,206 @@ class MovieBoxProvider : MainAPI() {
         if (!token.isNullOrBlank()) {
             put("Authorization", "Bearer $token")
         }
-        // Standard static headers sent by MovieBox's public web client to BFF endpoints
-        if (includeClientBffHeaders || includePlayHeader) {
-            put("x-fetc-url", "h5sec\u00a0")
-            put("x-fetch-thief", "everyday\u00a0")
-        }
-        if (includePlayHeader) {
-            put("x-fetch-thief1", "everyday1\u00a0")
+    }
+
+    /**
+     * Headers for /wefeed-h5api-bff/subject/play, matching MovieBox's public web client.
+     * Note: These contain trailing NBSP (U+00A0 / UTF-8 C2 A0) which OkHttp rejects or strips,
+     * so they must be sent via [httpsGetRawUtf8Headers] instead of NiceHttp/OkHttp.
+     */
+    private fun playRawHeaders(
+        referer: String,
+        token: String?,
+    ): Map<String, String> = buildMap {
+        putAll(asciiHeaders(referer = referer, token = token))
+        put("x-fetc-url", "h5sec\u00a0")
+        put("x-fetch-thief", "everyday\u00a0")
+        put("x-fetch-thief1", "everyday1\u00a0")
+    }
+
+    private data class RawHttpResponse(
+        val code: Int,
+        val headers: Map<String, List<String>>,
+        val body: String,
+    ) {
+        fun header(name: String): String? =
+            headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }
+                ?.value?.firstOrNull()
+
+        fun cookies(): Map<String, String> {
+            val map = mutableMapOf<String, String>()
+            headers.entries
+                .filter { it.key.equals("Set-Cookie", ignoreCase = true) }
+                .flatMap { it.value }
+                .forEach { raw ->
+                    val pair = raw.substringBefore(";").trim()
+                    val idx = pair.indexOf('=')
+                    if (idx > 0) {
+                        map[pair.substring(0, idx).trim()] = pair.substring(idx + 1).trim()
+                    }
+                }
+            return map
         }
     }
 
-    private fun extractToken(headers: okhttp3.Headers, cookies: Map<String, String>): String? {
-        headers["x-user"]?.let { raw ->
+    /**
+     * Performs an HTTPS/1.1 GET over a verified TLS socket while preserving exact UTF-8 header bytes.
+     * OkHttp and Android's HttpURLConnection reject (IllegalArgumentException) or trim U+00A0 bytes
+     * required by MovieBox's public /subject/play endpoint.
+     */
+    private fun httpsGetRawUtf8Headers(
+        urlStr: String,
+        headers: Map<String, String>,
+        redirectsLeft: Int = 3,
+    ): RawHttpResponse {
+        val uri = URI(urlStr)
+        val host = uri.host ?: return RawHttpResponse(0, emptyMap(), "")
+        val port = if (uri.port > 0) uri.port else 443
+        val path = (uri.rawPath?.takeIf { it.isNotEmpty() } ?: "/") +
+            (uri.rawQuery?.let { "?$it" } ?: "")
+
+        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val socket = factory.createSocket() as SSLSocket
+        socket.use { tls ->
+            tls.connect(InetSocketAddress(host, port), 15_000)
+            tls.soTimeout = 20_000
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val params = tls.sslParameters
+                params.serverNames = listOf(SNIHostName(host))
+                tls.sslParameters = params
+            }
+            tls.startHandshake()
+
+            val verifier = HttpsURLConnection.getDefaultHostnameVerifier()
+            if (!verifier.verify(host, tls.session)) {
+                throw SSLHandshakeException("TLS hostname verification failed for $host")
+            }
+
+            val reqBuilder = StringBuilder()
+            reqBuilder.append("GET ").append(path).append(" HTTP/1.1\r\n")
+            reqBuilder.append("Host: ").append(host).append("\r\n")
+            reqBuilder.append("Connection: close\r\n")
+            reqBuilder.append("Accept-Encoding: identity\r\n")
+            for ((k, v) in headers) {
+                reqBuilder.append(k).append(": ").append(v).append("\r\n")
+            }
+            reqBuilder.append("\r\n")
+
+            val out = tls.outputStream
+            out.write(reqBuilder.toString().toByteArray(StandardCharsets.UTF_8))
+            out.flush()
+
+            val raw = ByteArrayOutputStream()
+            val input = tls.inputStream
+            val buffer = ByteArray(8192)
+            while (true) {
+                val read = input.read(buffer)
+                if (read == -1) break
+                raw.write(buffer, 0, read)
+            }
+
+            val all = raw.toByteArray()
+            val sep = findHeaderSeparator(all)
+            if (sep == -1) return RawHttpResponse(0, emptyMap(), "")
+
+            val headerLines = String(all, 0, sep, StandardCharsets.ISO_8859_1).split("\r\n")
+            val statusCode = headerLines.firstOrNull()
+                ?.split(" ")
+                ?.getOrNull(1)
+                ?.toIntOrNull() ?: 0
+
+            val respHeaders = mutableMapOf<String, MutableList<String>>()
+            for (i in 1 until headerLines.size) {
+                val line = headerLines[i]
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    val key = line.substring(0, colon).trim()
+                    val value = line.substring(colon + 1).trim()
+                    respHeaders.getOrPut(key) { mutableListOf() }.add(value)
+                }
+            }
+
+            if (statusCode in listOf(301, 302, 303, 307, 308) && redirectsLeft > 0) {
+                val location = respHeaders.entries
+                    .firstOrNull { it.key.equals("Location", ignoreCase = true) }
+                    ?.value?.firstOrNull()
+                if (!location.isNullOrBlank()) {
+                    val resolved = uri.resolve(location).toString()
+                    return httpsGetRawUtf8Headers(resolved, headers, redirectsLeft - 1)
+                }
+            }
+
+            var bodyBytes = all.copyOfRange(sep + 4, all.size)
+            val transferEncoding = respHeaders.entries
+                .firstOrNull { it.key.equals("Transfer-Encoding", ignoreCase = true) }
+                ?.value?.joinToString(",")?.lowercase(Locale.ROOT).orEmpty()
+            if (transferEncoding.contains("chunked")) {
+                bodyBytes = decodeChunked(bodyBytes)
+            }
+
+            val contentEncoding = respHeaders.entries
+                .firstOrNull { it.key.equals("Content-Encoding", ignoreCase = true) }
+                ?.value?.joinToString(",")?.lowercase(Locale.ROOT).orEmpty()
+            if (contentEncoding.contains("gzip")) {
+                bodyBytes = GZIPInputStream(ByteArrayInputStream(bodyBytes)).use { it.readBytes() }
+            }
+
+            return RawHttpResponse(
+                code = statusCode,
+                headers = respHeaders,
+                body = String(bodyBytes, StandardCharsets.UTF_8),
+            )
+        }
+    }
+
+    private fun findHeaderSeparator(data: ByteArray): Int {
+        for (i in 0 until data.size - 3) {
+            if (data[i] == '\r'.code.toByte() &&
+                data[i + 1] == '\n'.code.toByte() &&
+                data[i + 2] == '\r'.code.toByte() &&
+                data[i + 3] == '\n'.code.toByte()
+            ) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    private fun decodeChunked(data: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        var i = 0
+        while (i < data.size) {
+            var lineEnd = i
+            while (lineEnd < data.size - 1 &&
+                !(data[lineEnd] == '\r'.code.toByte() && data[lineEnd + 1] == '\n'.code.toByte())
+            ) {
+                lineEnd++
+            }
+            if (lineEnd >= data.size - 1) break
+            val sizeToken = String(data, i, lineEnd - i, StandardCharsets.US_ASCII)
+                .substringBefore(";")
+                .trim()
+            if (sizeToken.isEmpty()) break
+            val chunkSize = sizeToken.toIntOrNull(16) ?: break
+            if (chunkSize == 0) break
+            val start = lineEnd + 2
+            val end = (start + chunkSize).coerceAtMost(data.size)
+            out.write(data, start, end - start)
+            i = end + 2
+        }
+        return out.toByteArray()
+    }
+
+    private fun extractToken(xUserHeader: String?, cookies: Map<String, String>): String? {
+        xUserHeader?.let { raw ->
             tryParseJson<XUserHeader>(raw)?.token?.takeIf { it.isNotBlank() }?.let { return it }
         }
         cookies["token"]?.takeIf { it.isNotBlank() }?.let { return it }
         return null
     }
+
+    private fun extractToken(headers: okhttp3.Headers, cookies: Map<String, String>): String? =
+        extractToken(headers["x-user"], cookies)
 
     private suspend fun ensureToken(forceRefresh: Boolean = false): String? {
         if (!forceRefresh) {
@@ -102,7 +299,7 @@ class MovieBoxProvider : MainAPI() {
         }
         val resp = app.get(
             url = "$mainUrl/wefeed-h5api-bff/home-v2?host=${hostName()}",
-            headers = baseHeaders(),
+            headers = asciiHeaders(),
         )
         return extractToken(resp.okhttpResponse.headers, resp.cookies)?.also {
             cachedToken = it
@@ -164,7 +361,7 @@ class MovieBoxProvider : MainAPI() {
                 if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
                 val resp = app.get(
                     url = "$mainUrl/wefeed-h5api-bff/home-v2?host=${hostName()}",
-                    headers = baseHeaders(),
+                    headers = asciiHeaders(),
                 )
                 extractToken(resp.okhttpResponse.headers, resp.cookies)?.let { cachedToken = it }
                 val envelope = parseJson<ApiEnvelope<HomeData>>(resp.text)
@@ -180,7 +377,7 @@ class MovieBoxProvider : MainAPI() {
             "trending" -> {
                 val resp = app.get(
                     url = "$mainUrl/wefeed-h5api-bff/subject/trending?page=$page&perPage=20",
-                    headers = baseHeaders(token = ensureToken()),
+                    headers = asciiHeaders(token = ensureToken()),
                 )
                 extractToken(resp.okhttpResponse.headers, resp.cookies)?.let { cachedToken = it }
                 val envelope = parseJson<ApiEnvelope<TrendingData>>(resp.text)
@@ -195,7 +392,7 @@ class MovieBoxProvider : MainAPI() {
             "recent" -> {
                 val resp = app.get(
                     url = "$mainUrl/wefeed-h5api-bff/subject/recently-updated?page=$page&perPage=20",
-                    headers = baseHeaders(token = ensureToken()),
+                    headers = asciiHeaders(token = ensureToken()),
                 )
                 extractToken(resp.okhttpResponse.headers, resp.cookies)?.let { cachedToken = it }
                 val envelope = parseJson<ApiEnvelope<RecentlyUpdatedData>>(resp.text)
@@ -222,7 +419,7 @@ class MovieBoxProvider : MainAPI() {
         ).toJson()
         val resp = app.post(
             url = "$mainUrl/wefeed-h5api-bff/subject/search",
-            headers = baseHeaders(token = token),
+            headers = asciiHeaders(token = token),
             requestBody = payload.toRequestBody(jsonMediaType),
         )
         extractToken(resp.okhttpResponse.headers, resp.cookies)?.let { cachedToken = it }
@@ -253,11 +450,7 @@ class MovieBoxProvider : MainAPI() {
 
         val resp = app.get(
             url = "$mainUrl/wefeed-h5api-bff/detail?detailPath=${encodeParam(detailPath)}",
-            headers = baseHeaders(
-                referer = pageUrl,
-                token = cachedToken,
-                includeClientBffHeaders = true,
-            ),
+            headers = asciiHeaders(referer = pageUrl, token = cachedToken),
         )
         val token = extractToken(resp.okhttpResponse.headers, resp.cookies)?.also {
             cachedToken = it
@@ -285,7 +478,7 @@ class MovieBoxProvider : MainAPI() {
         val recommendations = runCatching {
             val recResp = app.get(
                 url = "$mainUrl/wefeed-h5api-bff/subject/detail-rec?subjectId=${encodeParam(subjectId)}&page=1&perPage=12",
-                headers = baseHeaders(referer = pageUrl, token = token),
+                headers = asciiHeaders(referer = pageUrl, token = token),
             )
             tryParseJson<ApiEnvelope<SearchData>>(recResp.text)
                 ?.data?.items.orEmpty()
@@ -357,6 +550,11 @@ class MovieBoxProvider : MainAPI() {
         return if (maxEp > 0) (1..maxEp).toList() else emptyList()
     }
 
+    private fun parseQuality(resolution: String?): Int {
+        val clean = resolution?.substringBefore(",")?.trim()
+        return clean?.toIntOrNull() ?: getQualityFromName(clean)
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -365,7 +563,7 @@ class MovieBoxProvider : MainAPI() {
     ): Boolean {
         val payload = tryParseJson<LoadLinkPayload>(data) ?: return false
         val referer = "$mainUrl/play/${payload.detailPath}"
-        val token = ensureToken()
+        var token = ensureToken()
 
         val playUrl = buildString {
             append("$mainUrl/wefeed-h5api-bff/subject/play")
@@ -379,17 +577,22 @@ class MovieBoxProvider : MainAPI() {
             append("&supportCodecs%5Bhevc%5D=2")
         }
 
-        val resp = app.get(
-            url = playUrl,
-            headers = baseHeaders(
-                referer = referer,
-                token = token,
-                includePlayHeader = true,
-            ),
+        var resp = httpsGetRawUtf8Headers(
+            urlStr = playUrl,
+            headers = playRawHeaders(referer = referer, token = token),
         )
-        extractToken(resp.okhttpResponse.headers, resp.cookies)?.let { cachedToken = it }
+        extractToken(resp.header("x-user"), resp.cookies())?.let { cachedToken = it }
 
-        val playData = tryParseJson<ApiEnvelope<PlayData>>(resp.text)?.data ?: return false
+        if (resp.code == 400 || resp.code == 401 || resp.body.contains("invalid token", ignoreCase = true)) {
+            token = ensureToken(forceRefresh = true)
+            resp = httpsGetRawUtf8Headers(
+                urlStr = playUrl,
+                headers = playRawHeaders(referer = referer, token = token),
+            )
+            extractToken(resp.header("x-user"), resp.cookies())?.let { cachedToken = it }
+        }
+
+        val playData = tryParseJson<ApiEnvelope<PlayData>>(resp.body)?.data ?: return false
         if (playData.vipLocked == true) return false
 
         val mp4Streams = playData.streams.orEmpty()
@@ -399,20 +602,24 @@ class MovieBoxProvider : MainAPI() {
         val dashStreams = playData.dash.orEmpty()
             .filter { !it.url.isNullOrBlank() && it.vipLocked != true }
 
-        // Fetch public captions/subtitles using the first available MP4 stream ID
+        // Fetch public captions/subtitles using the first available stream ID
         val captionStreamId = mp4Streams.firstOrNull()?.id
             ?: dashStreams.firstOrNull()?.id
             ?: hlsStreams.firstOrNull()?.id
         if (!captionStreamId.isNullOrBlank()) {
             runCatching {
-                val format = if (mp4Streams.isNotEmpty()) "MP4" else if (dashStreams.isNotEmpty()) "DASH" else "HLS"
+                val format = when {
+                    mp4Streams.isNotEmpty() -> "MP4"
+                    dashStreams.isNotEmpty() -> "DASH"
+                    else -> "HLS"
+                }
                 val capUrl = "$mainUrl/wefeed-h5api-bff/subject/caption" +
                     "?format=$format&id=${encodeParam(captionStreamId)}" +
                     "&subjectId=${encodeParam(payload.subjectId)}" +
                     "&detail_path=${encodeParam(payload.detailPath)}"
                 val capResp = app.get(
                     url = capUrl,
-                    headers = baseHeaders(referer = referer, token = cachedToken ?: token),
+                    headers = asciiHeaders(referer = referer, token = cachedToken ?: token),
                 )
                 tryParseJson<ApiEnvelope<CaptionData>>(capResp.text)
                     ?.data?.captions.orEmpty()
@@ -432,6 +639,7 @@ class MovieBoxProvider : MainAPI() {
             val streamUrl = stream.url ?: return@forEach
             val resLabel = stream.resolutions?.takeIf { it.isNotBlank() }?.let { "${it}p" } ?: "Auto"
             val codecTag = stream.codecName?.takeIf { it.isNotBlank() }?.uppercase()?.let { " [$it]" } ?: ""
+            val headers = buildStreamHeaders(stream, referer)
             callback(
                 newExtractorLink(
                     source = name,
@@ -440,7 +648,8 @@ class MovieBoxProvider : MainAPI() {
                     type = ExtractorLinkType.VIDEO,
                 ) {
                     this.referer = referer
-                    this.quality = getQualityFromName(stream.resolutions)
+                    this.quality = parseQuality(stream.resolutions)
+                    this.headers = headers
                 }
             )
             foundAny = true
@@ -457,7 +666,7 @@ class MovieBoxProvider : MainAPI() {
                     type = ExtractorLinkType.M3U8,
                 ) {
                     this.referer = referer
-                    this.quality = getQualityFromName(stream.resolutions?.substringBefore(","))
+                    this.quality = parseQuality(stream.resolutions)
                     this.headers = headers
                 }
             )
@@ -475,7 +684,7 @@ class MovieBoxProvider : MainAPI() {
                     type = ExtractorLinkType.DASH,
                 ) {
                     this.referer = referer
-                    this.quality = getQualityFromName(stream.resolutions?.substringBefore(","))
+                    this.quality = parseQuality(stream.resolutions)
                     this.headers = headers
                 }
             )
@@ -488,6 +697,7 @@ class MovieBoxProvider : MainAPI() {
     private fun buildStreamHeaders(stream: StreamItem, referer: String): Map<String, String> = buildMap {
         put("Referer", referer)
         put("Origin", mainUrl)
+        put("User-Agent", userAgent)
         val signCookie = stream.signCookie?.takeIf { it.isNotBlank() }
         if (signCookie != null) {
             put("Cookie", signCookie)

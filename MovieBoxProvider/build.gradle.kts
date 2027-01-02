@@ -1,4 +1,4 @@
-version = 8
+version = 9
 
 cloudstream {
     description = "MovieBox (moviebox26.com) - Film, Series, Anime, dan Drama Asia"
